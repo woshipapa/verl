@@ -27,3 +27,49 @@ python -B -m side_b_rl214.test_ri_transition "$RLINF"
 ```
 
 Keep assertions enabled. The continuation test deliberately reproduces a mismatch on the suffix-only accessor with synthetic tokens. It is a source-level regression test for that revision. It makes no claim about an untested engine or any pilot that did not trigger migration.
+
+## Controller review and transfer evidence
+
+The fixed allocation audit requires explicit `allocation="fixed"` and an empty
+`migration_log` on every visit. It rejects overlap of the gross energy intervals,
+including endpoint overhangs between arms or across the warmup boundary.
+Preserve a contaminated block in full. Do not trim gross counter deltas by
+fitting idle power. `mean_T_s` is seconds per visit and `mean_E_kJ` is whole-device
+kJ per visit. `mean_E_saved_kJ` is Native minus the selected arm on the same 50
+indices. `pairs_vs_native` holds the individual comparisons. Cell percentages
+use ratios of means.
+
+The feedback price sums the guarded offers for the actual requested vector and
+charges the whole-board residual once even if the width is unchanged. An
+expired or losing proposal is vetoed. A previously vetoed rank stays at Boost.
+Actions and outcomes are separate. The disjoint action accounting is
+`evals = step_downs + rollbacks + veto_only + holds`. A step down or rollback can
+also trigger another veto. `vetoes` counts every veto, `rollbacks_or_vetoes`
+counts the union, and `step_down_vetoes` and `rollback_vetoes` identify overlap.
+A requested action needs independent hardware confirmation.
+
+For dynamic candidates, use `migration.callbacks` for stop-before-resume
+ordering and `migration.verify_moves` for the requested, observed and received
+state. Retain independent engine observations. The verifier checks complete
+prefix, remaining budget, token-by-token behavior log probabilities, owner
+history, KV/RNG snapshots, and query and causal-pair coverage of all 36 layers.
+Never fill missing traces with a planner estimate. Without these observations,
+a dynamic row stays on hold. A successful CPU test grants no live admission.
+Keep any explicitly corrected contract separate and symmetric across arms.
+
+Run the additional CPU probes with assertions enabled.
+
+```sh
+python -B -m unittest side_b_rl214.test_boundary side_b_rl214.test_migration
+python -B -m side_b_rl214.test_ri_continuation "$RLINF"
+python -B -m side_b_rl214.test_ri_resize "$RLINF"
+```
+
+The RollPacker transition fixture exercises immediate, delayed and missing
+callbacks, an explicit empty reply control and a queued data object. It stops
+at the next prompt boundary. The RLinf fixture uses the real scheduler and
+both managers with synthetic channel traffic. It tests the default wait before
+the final iteration as well as the disabled control. The continuation probe
+uses the pinned schema and isolated worker methods with engine replies supplied
+by the fixture. Expected source failures are regression evidence. They do not
+authorize changing the unmodified reference.

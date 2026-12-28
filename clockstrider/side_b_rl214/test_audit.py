@@ -228,6 +228,8 @@ def dataset():
             )
             d.update(
                 identities=ids,
+                allocation="fixed",
+                migration_log=[],
                 work=work,
                 selection=choice,
                 selection_id=digest(asdict(choice)),

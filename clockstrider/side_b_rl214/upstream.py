@@ -63,7 +63,7 @@ def dynamic(kind, root):
             )
 
     if kind == "rlinf":
-        from rlinf.workers.dynamic_scheduler.manager import RolloutManager
+        from rlinf.workers.dynamic_scheduler.manager import ActorManager, RolloutManager
         from rlinf.workers.dynamic_scheduler.utils import (
             DynamicSchedulerState,
             RolloutAction,
@@ -90,10 +90,22 @@ def dynamic(kind, root):
             "_assign_sequences_sequential",
             "finish",
         )
+        trace(
+            ActorManager,
+            "pre_process_impl",
+            "wait_for_actor_update",
+            "try_allocate",
+            "release_or_allocate",
+            "allocate_resource",
+            "release_resource",
+            "scale",
+            "main_loop_finalize",
+        )
         trace(DynamicSchedulerState, "__init__", "update")
         api = NS(
             worker=SchedulerWorker,
             manager=RolloutManager,
+            actor=ActorManager,
             state=DynamicSchedulerState,
             action=RolloutAction,
             report=RolloutReport,

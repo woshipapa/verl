@@ -21,6 +21,10 @@ def digest_ok(h):
 
 
 def work_proof(record):
+    check(
+        record.get("allocation") == "fixed" and record.get("migration_log") == [],
+        "fixed allocation cannot certify migrated work",
+    )
     ids = record["identities"]
     for field in (
         "input",
@@ -173,11 +177,27 @@ def reduce_arm(group):
         observations = [a["window"]["D49"] for a in group]
         return None if None in observations else sum(x[k] for x in observations) / 1e9
 
-    events = Counter(e["category"] for a in group for e in a["feedback"])
-    counts = {k: events[k] for k in ("holds", "step_downs", "rollbacks_or_vetoes")}
-    check(sum(counts.values()) == events.total(), "unknown decision")
+    evidence = [e for a in group for e in a["feedback"]]
+    events = Counter(e["category"] for e in evidence)
+    counts = {k: events[k] for k in ("holds", "step_downs", "rollbacks", "vetoes")}
+    check(sum(counts.values()) == len(evidence), "unknown decision")
+    counts["veto_only"] = counts["vetoes"]
+    counts["vetoes"] = sum(e["veto"] for e in evidence)
+    counts["rollbacks_or_vetoes"] = sum(e["rollback"] or e["veto"] for e in evidence)
+    counts["step_down_vetoes"] = sum(
+        e["veto"] and e["category"] == "step_downs" for e in evidence
+    )
+    counts["rollback_vetoes"] = sum(e["veto"] and e["rollback"] for e in evidence)
+    check(
+        counts["vetoes"]
+        == counts["veto_only"] + counts["step_down_vetoes"] + counts["rollback_vetoes"],
+        "veto accounting",
+    )
     return dict(
         T_s=ns / 1e9,
+        mean_T_s=ns / 50e9,
+        mean_E_kJ=joules / 50000,
+        evals=len(evidence),
         E_j=joules,
         P_avg_w=joules * 1e9 / ns,
         B_gpu_s=union("B_ns"),
@@ -223,6 +243,7 @@ def audit(kind, records, fit, held, receipt, scope):
     by_arm = {k: [] for k in ARMS}
     excluded = 0
     end = 0
+    gross_end = 0
     problems = set()
     for i in range(60):
         if i == 10:
@@ -240,6 +261,10 @@ def audit(kind, records, fit, held, receipt, scope):
             same[arm] = (s, work_proof(rec))
             w = window(rec)
             check(end < w["start_ns"], "overlapping visit")
+            # Raw whole-board joules include the endpoint envelope. Never
+            # prorate or subtract synthetic idle energy from a mixed reading.
+            check(gross_end <= w["gross_start_ns"], "overlapping energy envelope")
+            gross_end = w["gross_end_ns"]
             end = w["end_ns"]
             key = visit(i, arm, s.key)
             ops = transactions.pop(key, [])
@@ -322,6 +347,26 @@ def audit(kind, records, fit, held, receipt, scope):
     for arm in ARMS:
         a = result[arm]
         a["vs_base"] = compare(a, result[BASE])
+        pairs = []
+        for left, right in zip(by_arm[BASE], by_arm[arm], strict=True):
+            check(left["index"] == right["index"], "iteration alignment")
+            b = left["window"]
+            w = right["window"]
+            pairs.append(
+                dict(
+                    index=left["index"],
+                    T_s=w["T_ns"] / 1e9,
+                    E_kJ=w["E_j"] / 1000,
+                    saved_kJ=(b["E_j"] - w["E_j"]) / 1000,
+                    delta_T_pct=100 * (w["T_ns"] / b["T_ns"] - 1),
+                    delta_E_pct=100 * (w["E_j"] / b["E_j"] - 1),
+                )
+            )
+        a["pairs_vs_native"] = pairs
+        a["mean_E_saved_kJ"] = fsum(p["saved_kJ"] for p in pairs) / 50
+        # Cell deltas are ratios of the two means, never a mean of ratios.
+        a["delta_T_pct"] = a["vs_base"]["T_s"]
+        a["delta_E_pct"] = a["vs_base"]["E_j"]
         a["vs_l1"] = compare(a, result[L1])
         if arm in (BASE, L1):
             check(

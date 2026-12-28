@@ -45,7 +45,12 @@ class Progress:
             type(remaining) is int and remaining == self.remaining,
             "remaining generation budget",
         )
-        check(tuple(payload) == self.prefix, "lost, duplicated or reordered tokens")
+        check(
+            isinstance(payload, (tuple, list))
+            and all(type(v) is int for v in payload)
+            and tuple(payload) == self.prefix,
+            "lost, duplicated or reordered tokens",
+        )
 
 
 def normalize(records, expected, *, contract="original"):
@@ -169,3 +174,51 @@ def verify_transfer(
         causal_pairs=pairs,
         first_resumed_position=seen_queries[pre_index][0],
     )
+
+
+def terminal(tokens, logp, limit):
+    """At a verified token cap, complete locally. Reject any overrun."""
+    check(
+        type(limit) is int and 0 < limit and len(tokens) == len(logp) <= limit,
+        "token cap",
+    )
+    check(all(type(x) is int and x >= 0 for x in tokens), "token identity")
+    check(
+        all(type(x) in (int, float) and isfinite(x) and x <= 0 for x in logp),
+        "token LP",
+    )
+    return len(tokens) == limit
+
+
+def merge_segments(segments, expected, limit, *, contract="original"):
+    """Strict original result or an explicitly labelled SGLang suffix diagnostic."""
+    check(contract in ("original", "sglang-suffix") and segments, "LP contract")
+    check(contract != "original" or len(segments) == 1, "unmodified output required")
+    values = []
+    behavior = []
+    for i, r in enumerate(segments):
+        m = r["meta_info"]
+        ids = r["output_ids"]
+        lp = m["output_token_logprobs"]
+        check(len(ids) == len(lp), "partial log probabilities")
+        if i + 1 < len(segments):
+            check(m["finish_reason"]["type"] == "abort", "non-causal concatenation")
+        else:
+            check(
+                m["finish_reason"]["type"] in ("length", "stop"),
+                "incomplete generation",
+            )
+        for token, entry in zip(ids, lp, strict=True):
+            check(
+                isinstance(entry, (list, tuple))
+                and len(entry) >= 2
+                and type(entry[1]) is int
+                and entry[1] == token,
+                "LP alignment",
+            )
+            values.append(token)
+            behavior.append(entry[0])
+        if terminal(values, behavior, limit):
+            check(i + 1 == len(segments), "resumed after cap")
+    check(tuple(values) == tuple(expected), "wrong completion")
+    return tuple(behavior)

@@ -17,7 +17,7 @@ class NextPrompt(Exception):
     pass
 
 
-def run(root, finished, ratio):
+def run(root, finished, ratio, callback="immediate"):
     import ray
 
     api, proof = dynamic("rp", str(root))
@@ -65,6 +65,24 @@ def run(root, finished, ratio):
     )
     phases = []
     logs = []
+    early_resumes = []
+    pending = []
+
+    def deliver(i):
+        rows = [
+            dict(
+                request_id=str(i),
+                token_ids=[1, i, 9, 7],
+                prompt_token_ids=[1, i],
+                prompt_length=2,
+            )
+        ]
+        if i == 7:
+            if callback == "empty_ack":
+                rows = []
+            if callback == "queued":
+                rows = [s.requests_buffers[str(i)]]
+        s.migrate_response(rows, i, None)
 
     def live(cluster, first_half):
         phases.append(first_half)
@@ -78,6 +96,8 @@ def run(root, finished, ratio):
                     for j in (0, 1)
                 ]
             for i in range(4, 8):
+                if i == 7 and callback in ("empty", "empty_ack"):
+                    continue
                 s.request_id_2_dp_rank[str(i)] = i
                 s.requests_buffers[str(i)] = api.proto.from_single_dict(
                     {
@@ -87,7 +107,9 @@ def run(root, finished, ratio):
                     }
                 )
                 s.load_balance_coordinator[i] = 1
-        check(len(phases) <= 3, "unbounded poll")
+        if len(phases) == 3 and pending:
+            deliver(pending.pop())
+        check(len(phases) <= 4, "unbounded poll")
 
     def more():
         raise NextPrompt
@@ -107,21 +129,13 @@ def run(root, finished, ratio):
             if command == api.command.MIGRATE_ALL:
                 check(data.meta_info["dp_rank"] == i and i >= 4, "source identity")
                 logs.append(["out", i])
-                s.migrate_response(
-                    [
-                        dict(
-                            request_id=str(i),
-                            token_ids=[1, i, 9, 7],
-                            prompt_token_ids=[1, i],
-                            prompt_length=2,
-                        )
-                    ],
-                    i,
-                    None,
-                )
+                if i == 7 and callback == "delayed":
+                    pending.append(i)
+                elif i != 7 or callback != "empty":
+                    deliver(i)
                 return ("ack", i)
             check(
-                command == api.command.RESUME and i < 4 and s.stop_second_half_servers,
+                command == api.command.RESUME and i < 4,
                 "premature resume",
             )
             req = data.meta_info["request_id"]
@@ -134,6 +148,8 @@ def run(root, finished, ratio):
                 data.batch["input_ids"].tolist() == [[1, int(req), 9, 7]],
                 "resume prefix",
             )
+            if not s.stop_second_half_servers:
+                early_resumes.append(int(req))
             logs.append(["in", i, int(req)])
 
     s.check_worker_alive = live
@@ -145,18 +161,69 @@ def run(root, finished, ratio):
 
     def response(ack):
         check(
-            ack[0] == "ack" and ack[1] in s.migrate_completion_ranks,
+            ack[0] == "ack"
+            and (
+                ack[1] in s.migrate_completion_ranks
+                or (ack[1] == 7 and callback in ("delayed", "empty"))
+            ),
             "unexpected transport reply",
         )
 
+    invalid_list = False
     with patch.object(ray, "get", side_effect=response):
         try:
             s.get_batch(data, 8)
         except NextPrompt:
             pass
+        except AttributeError as error:
+            check(
+                callback == "queued"
+                and error.name == "meta_info"
+                and type(error.obj) is list,
+                "unexpected callback type",
+            )
+            invalid_list = True
         else:
             raise AssertionError("fixture escaped observation boundary")
     s.progress_bar.close()
+    if callback != "immediate":
+        seen = sorted(v[2] for v in logs if v[0] == "in")
+        count = len(s.migrate_completion_ranks)
+        stopped = s.stop_second_half_servers
+        check(
+            invalid_list == (callback == "queued"), "queued DataProto list reproducer"
+        )
+        check(
+            count == (3 if callback == "empty" else 4) and stopped == (count == 4),
+            "callback cardinality",
+        )
+        check(
+            sorted(early_resumes)
+            == ([4, 5, 6] if callback in ("delayed", "empty") else []),
+            "pre-stop resume",
+        )
+        check(
+            seen
+            == (
+                {
+                    "empty": [4, 5, 6],
+                    "empty_ack": [4, 5, 6],
+                    "delayed": [4, 5, 6, 7],
+                    "queued": [],
+                }[callback]
+            ),
+            "resume coverage",
+        )
+        return dict(
+            callback=callback,
+            count=count,
+            stopped=stopped,
+            early=early_resumes,
+            resumed=seen,
+            invalid_list=invalid_list,
+            polls=len(phases),
+        )
+    check(not early_resumes, "immediate ordering")
     if ratio > 0 and finished >= int(8 * ratio):
         expected = (
             [["out", i] for i in range(4, 8)]
@@ -191,3 +258,6 @@ if __name__ == "__main__":
 
     for count, rho in ((3, 0.5), (4, 0.5), (5, 0.75), (6, 0.75), (6, 0.0)):
         print(json.dumps(run(sys.argv[1], count, rho)))
+
+    for mode in ("empty_ack", "empty", "delayed", "queued"):
+        print(json.dumps(run(sys.argv[1], 4, 0.5, mode)))

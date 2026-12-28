@@ -89,7 +89,9 @@ def window(x):
     )
     check(
         g["gross_includes_closing_quiet"] is True
+        and natural(g["energy_envelope_ns"])
         and natural(g["open_overhang_ns"])
+        and g["open_overhang_ns"] <= lo
         and natural(g["close_overhang_ns"])
         and g["energy_envelope_ns"]
         == ns + g["open_overhang_ns"] + g["close_overhang_ns"],
@@ -137,4 +139,6 @@ def window(x):
         P_avg_w=total * 1e9 / ns,
         D49=result,
         overhang_ns=[g["open_overhang_ns"], g["close_overhang_ns"]],
+        gross_start_ns=lo - g["open_overhang_ns"],
+        gross_end_ns=hi + g["close_overhang_ns"],
     )

@@ -1,6 +1,7 @@
 """L2 consumes only the already-collected phase summary of a completed step."""
 
 from dataclasses import dataclass
+from math import fsum, isclose
 from .pins import check
 from .physics import finite
 from .queue import BOOST, RANKS
@@ -40,6 +41,9 @@ class Decision:
     static: tuple
     applied_request: tuple
     reasons: tuple
+    vetoes: tuple
+    candidate_saving_j: float | None
+    approved_saving_j: float
     measured: bool
     index: int
 
@@ -94,6 +98,7 @@ class Feedback:
         self._last[key] = index
         targets = list(quote.targets)
         reasons = ["boost"] * 8
+        vetoes = [""] * 8
         for i in RANKS:
             if not targets[i]:
                 continue
@@ -105,7 +110,11 @@ class Feedback:
             if state and state["veto"]:
                 targets[i] = 0
                 reasons[i] = "rollback"
-            elif state and state["next"] != f and state["next"] in prices:
+            elif state and state["next"] != f:
+                if state["next"] not in prices:
+                    vetoes[i] = "expired_offer"
+                    reasons[i] = "hold"
+                    continue
                 lower = prices[state["next"]]
                 extra_ms = max(0.0, lower.guard_ms - prices[f].load_ms)
                 if (
@@ -116,33 +125,82 @@ class Feedback:
                     targets[i] = lower.mhz
                     reasons[i] = "step_down"
                 else:
+                    vetoes[i] = "expired_margin"
                     reasons[i] = "hold"
             else:
                 reasons[i] = "hold"
-        width = sum(v > 0 for v in targets)
-        if width and width != quote.width:
-            # Never assume that a narrower changed vector is cheaper.
+
+        def saving(vector):
+            width = sum(v > 0 for v in vector)
+            if not width:
+                return 0.0
             sw = self.charges.get(width)
-            old = self.charges[quote.width]
+            old = self.charges.get(quote.width)
+            # Offers already include each rank's gross entry and exit integral
+            # and the training-only uncertainty. Shorter edges cannot be
+            # assumed cheaper if idle power exceeds the active edge average.
+            # Keep a conservative bound, or fall back to Boost.
             if (
                 sw is None
-                or max(
-                    sw.entry_ms - old.entry_ms,
-                    sw.exit_ms - old.exit_ms,
-                    sw.incremental_j - old.incremental_j,
-                )
-                > 0
-                or sum(
-                    next(a.net_j for a in quote.prices[i] if a.mhz == f)
-                    for i, f in enumerate(targets)
-                    if f
-                )
-                <= sw.incremental_j
+                or old is None
+                or sw.entry_ms > old.entry_ms
+                or sw.exit_ms > old.exit_ms
             ):
+                return None
+            rows = []
+            for rank, freq in enumerate(vector):
+                if not freq:
+                    continue
+                offers = [z for z in quote.prices[rank] if z.mhz == freq]
+                check(len(offers) == 1, "ambiguous quote")
+                z = offers[0]
+                check(
+                    z.rank == rank
+                    and z.idle_w == self.idle[rank]
+                    and finite(z.net_j)
+                    and z.net_j > 0
+                    and z.guard_ms <= quote.boost.ms,
+                    "unsafe quoted action",
+                )
+                # Pay for any added idle tail. Take no refund on either edge.
+                rows.append(z.net_j - (old.window - sw.window) * z.idle_w / 1000)
+            return fsum(rows) - sw.incremental_j
+
+        original = saving(quote.targets)
+        check(
+            original is not None
+            and isclose(original, quote.min_saving_j, abs_tol=1e-10)
+            and (not quote.width or original > 0),
+            "static price",
+        )
+        candidate = approved = saving(targets)
+        if any(targets) and (candidate is None or candidate <= 0):
+            # Never restore a vetoed rank just to keep the old width.
+            if "rollback" in reasons:
+                for i, f in enumerate(targets):
+                    if f:
+                        vetoes[i] = "board_budget"
+                        reasons[i] = "rollback"
                 targets = list(BOOST)
-                reasons = ["rollback" if f else "boost" for f in quote.targets]
+                approved = 0.0
+            else:
+                for i, r in enumerate(reasons):
+                    if r == "step_down":
+                        reasons[i] = "hold"
+                        vetoes[i] = "board_budget"
+                targets = list(quote.targets)
+                approved = original
+        check(not any(targets) or approved > 0, "rewrite loses board energy")
         self._pending = Decision(
-            key, quote.targets, tuple(targets), tuple(reasons), self._measured, index
+            key,
+            quote.targets,
+            tuple(targets),
+            tuple(reasons),
+            tuple(vetoes),
+            candidate,
+            approved,
+            self._measured,
+            index,
         )
         self._quote = quote
         return self._pending
@@ -228,10 +286,16 @@ class Feedback:
                 streak=streak,
                 veto=bool(why),
             )
-            if why or d.reasons[i] == "rollback":
-                category = "rollbacks_or_vetoes"
+            # A command and feedback on its outcome are distinct. A
+            # step-down can trigger a veto for the next visit.
+            rollback = d.reasons[i] == "rollback"
+            veto = bool(why or d.vetoes[i])
+            if rollback:
+                category = "rollbacks"
             elif d.reasons[i] == "step_down":
                 category = "step_downs"
+            elif veto:
+                category = "vetoes"
             else:
                 category = "holds"
             records.append(
@@ -245,6 +309,11 @@ class Feedback:
                     action=d.reasons[i],
                     category=category,
                     reason=why,
+                    price_veto=d.vetoes[i],
+                    veto=veto,
+                    rollback=rollback,
+                    candidate_board_saving_j=d.candidate_saving_j,
+                    approved_board_saving_j=d.approved_saving_j,
                     observed=o.achieved,
                     margin_ms=slack,
                     ema_margin_ms=margin,
