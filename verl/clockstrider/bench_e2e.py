@@ -28,6 +28,24 @@ reader can check the partition rather than trust it.
 the same per-item response budget, so the generated-token ratio against the ``Native``
 baseline must be exactly ``1.0000``. The run aborts if it is not.
 
+**Everything end-to-end is reported per measured iteration.** Each arm record and each
+comparison against ``Native`` is stated as a per-iteration average over the measured
+window, divided by ``meas_steps`` and never by ``meas_steps + warmup_steps`` -- warmup
+contributes to neither total, so it cannot reach either average:
+
+``mean_iter_time_s``           ``total_time_s / meas_steps``
+``mean_iter_energy_j``         ``total_energy_j / meas_steps``
+``delta_iter_time_s``          ``arm.mean_iter_time_s - native.mean_iter_time_s``
+``delta_iter_time_pct``        ``100 * (arm.mean_iter_time_s / native.mean_iter_time_s - 1)``
+``iter_energy_reduction_j``    ``native.mean_iter_energy_j - arm.mean_iter_energy_j``
+``iter_energy_reduction_pct``  ``100 * (1 - arm.mean_iter_energy_j / native.mean_iter_energy_j)``
+
+Both energy figures are *reductions*: positive means the arm saves energy. The deltas
+are derived from the published ``mean_iter_*`` fields, so a reader can recompute them
+from the same document. The round-1 field names (``sim_total_s``, ``sim_per_step_s``,
+``sim_total_j``, ``sim_per_step_j``, ``delta_t_pct``, ``energy_ratio_vs_native``,
+``edp_ratio_vs_native``) are kept as aliases for backward compatibility.
+
 Outputs, written to ``--out-dir``:
 
 ``iter_progress.jsonl``
@@ -407,15 +425,30 @@ def _run_arm(
             f"{clock_stats['critical_path_block_ms']} ms; the contract is 0.0 ms"
         )
 
+    # Per-iteration averages over the measured window only. The divisor is meas_steps,
+    # never meas_steps + warmup_steps: warmup is 100% excluded from both totals, so it
+    # cannot appear in either average.
+    meas_steps = max(1, int(args.meas_steps))
+    total_time_s = meas["sim_s"]
+    total_energy_j = meas["sim_j"]
+    mean_iter_time_s = round(total_time_s / meas_steps, 6)
+    mean_iter_energy_j = round(total_energy_j / meas_steps, 4)
+
     out = {
         "arm": arm,
         "plan": plan.as_dict(),
         "meas_steps": int(args.meas_steps),
         "warmup_steps": int(args.warmup_steps),
-        "sim_total_s": round(meas["sim_s"], 6),
-        "sim_per_step_s": round(meas["sim_s"] / max(1, args.meas_steps), 6),
-        "sim_total_j": round(meas["sim_j"], 4),
-        "sim_per_step_j": round(meas["sim_j"] / max(1, args.meas_steps), 4),
+        # --- canonical end-to-end metrics (measured iterations only) ---
+        "total_time_s": round(total_time_s, 6),
+        "total_energy_j": round(total_energy_j, 4),
+        "mean_iter_time_s": mean_iter_time_s,
+        "mean_iter_energy_j": mean_iter_energy_j,
+        # --- retained for backward compatibility with round-1 result.json readers ---
+        "sim_total_s": round(total_time_s, 6),
+        "sim_per_step_s": mean_iter_time_s,
+        "sim_total_j": round(total_energy_j, 4),
+        "sim_per_step_j": mean_iter_energy_j,
         "transition_j": round(meas["transition_j"], 6),
         "sum_gen_tokens": meas["gen_tokens"],
         "nonzero_lock_count": plan.nonzero_lock_count(),
@@ -547,15 +580,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"({res['sum_gen_tokens']} vs {base_tokens} generated tokens)"
             )
 
+    # ------------------------------------- per-iteration comparison against Native
+    # Every comparison below is computed from the published ``mean_iter_*`` fields, so
+    # the numbers a reader sees are exactly the numbers the deltas were derived from.
     base = results["Native"]
+    base_t = base["mean_iter_time_s"]
+    base_j = base["mean_iter_energy_j"]
     for arm, res in results.items():
-        res["delta_t_pct"] = round((res["sim_per_step_s"] / max(1e-12, base["sim_per_step_s"]) - 1) * 100, 4)
-        res["energy_ratio_vs_native"] = round(res["sim_per_step_j"] / max(1e-12, base["sim_per_step_j"]), 5)
+        res["delta_iter_time_s"] = round(res["mean_iter_time_s"] - base_t, 6)
+        res["delta_iter_time_pct"] = round(100.0 * (res["mean_iter_time_s"] / max(1e-12, base_t) - 1.0), 4)
+        # Positive == this arm saves energy per iteration relative to Native.
+        res["iter_energy_reduction_j"] = round(base_j - res["mean_iter_energy_j"], 4)
+        res["iter_energy_reduction_pct"] = round(100.0 * (1.0 - res["mean_iter_energy_j"] / max(1e-12, base_j)), 4)
+        # Retained for backward compatibility with round-1 result.json readers.
+        res["delta_t_pct"] = res["delta_iter_time_pct"]
+        res["energy_ratio_vs_native"] = round(res["mean_iter_energy_j"] / max(1e-12, base_j), 5)
         res["edp_ratio_vs_native"] = round(
-            (res["sim_per_step_j"] * res["sim_per_step_s"])
-            / max(1e-12, base["sim_per_step_j"] * base["sim_per_step_s"]),
-            5,
+            (res["mean_iter_energy_j"] * res["mean_iter_time_s"]) / max(1e-12, base_j * base_t), 5
         )
+
+    per_iteration_summary = {
+        arm: {
+            "mean_iter_time_s": results[arm]["mean_iter_time_s"],
+            "mean_iter_energy_j": results[arm]["mean_iter_energy_j"],
+            "delta_iter_time_s": results[arm]["delta_iter_time_s"],
+            "delta_iter_time_pct": results[arm]["delta_iter_time_pct"],
+            "iter_energy_reduction_j": results[arm]["iter_energy_reduction_j"],
+            "iter_energy_reduction_pct": results[arm]["iter_energy_reduction_pct"],
+        }
+        for arm in arms
+    }
 
     # ------------------------------------------------------------------ write
     with open(iter_path, "w") as fh:
@@ -604,6 +658,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stages": list(EXCLUDED_STAGES),
             "per_arm": {arm: results[arm]["exclusions"] for arm in arms},
         },
+        "per_iteration_metrics": {
+            "baseline_arm": "Native",
+            "meas_steps": int(args.meas_steps),
+            "warmup_steps_excluded": int(args.warmup_steps),
+            "averaged_over": (
+                f"the {args.meas_steps} measured iterations only; the "
+                f"{args.warmup_steps} warmup iterations are 100% excluded from both "
+                "totals, so they appear in neither average"
+            ),
+            "definitions": {
+                "mean_iter_time_s": "total_time_s / meas_steps",
+                "mean_iter_energy_j": "total_energy_j / meas_steps",
+                "delta_iter_time_s": "arm.mean_iter_time_s - native.mean_iter_time_s",
+                "delta_iter_time_pct": "100 * (arm.mean_iter_time_s / native.mean_iter_time_s - 1)",
+                "iter_energy_reduction_j": (
+                    "native.mean_iter_energy_j - arm.mean_iter_energy_j (positive == energy saved)"
+                ),
+                "iter_energy_reduction_pct": "100 * (1 - arm.mean_iter_energy_j / native.mean_iter_energy_j)",
+            },
+            "per_arm": per_iteration_summary,
+        },
         "arms": results,
         "outputs": [OUT_ITER, OUT_RESULT, OUT_SUMS],
     }
@@ -613,18 +688,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     sums_path.write_text("\n".join(lines) + "\n")
 
     print(
-        f"[clockstrider] {len(arms)} arms x {args.meas_steps} measured steps "
-        f"({args.warmup_steps} warmup excluded) on {args.device_family}; "
+        f"[clockstrider] {len(arms)} arms x {args.meas_steps} measured iterations "
+        f"({args.warmup_steps} warmup iterations 100% excluded) on {args.device_family}; "
         f"holdout MAPE freq-aware={cost_model_report['freq_aware']['holdout_mape']:.4f} "
         f"vs linear={cost_model_report['freq_oblivious_linear']['holdout_mape']:.4f}",
+        flush=True,
+    )
+    print(
+        f"[clockstrider] per-iteration averages over {args.meas_steps} measured "
+        "iterations; energy reduction is positive when the arm saves energy vs Native",
         flush=True,
     )
     for arm in arms:
         r = results[arm]
         print(
             f"[clockstrider] {arm:<11} K={r['plan']['k_active']} locks={r['nonzero_lock_count']} "
-            f"t/step={r['sim_per_step_s'] * 1e3:.2f}ms dt={r['delta_t_pct']:+.2f}% "
-            f"E/step={r['sim_per_step_j']:.1f}J Eratio={r['energy_ratio_vs_native']:.3f} "
+            f"mean_iter_time={r['mean_iter_time_s'] * 1e3:.2f}ms "
+            f"(d={r['delta_iter_time_s'] * 1e3:+.2f}ms, {r['delta_iter_time_pct']:+.2f}%) "
+            f"mean_iter_energy={r['mean_iter_energy_j']:.1f}J "
+            f"(saved {r['iter_energy_reduction_j']:+.1f}J, {r['iter_energy_reduction_pct']:+.2f}%) "
             f"EDP={r['edp_ratio_vs_native']:.3f} tok_r={r['tok_r']:.4f} "
             f"block={r['clock']['critical_path_block_ms']:.1f}ms",
             flush=True,

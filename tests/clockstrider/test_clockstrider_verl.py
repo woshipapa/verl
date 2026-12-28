@@ -21,7 +21,10 @@ b. ``Native`` and ``L1`` emit zero non-zero MHz locks while ``L2``, ``L1+L2`` an
    ``ClosedLoop`` emit more than zero;
 c. ``DeltaLatestAsyncClock`` coalesces bursts and never blocks the critical path;
 d. closed-loop step-downs and safety vetoes are deterministic and warmup-isolated;
-e. ``bench_e2e.py --dry-run`` succeeds on CPU and writes valid artifacts;
+e. ``bench_e2e.py --dry-run`` succeeds on CPU and writes valid artifacts, whose
+   end-to-end numbers are per-iteration averages over the measured window (warmup 100%
+   excluded) with exact ``delta_iter_time_*`` / ``iter_energy_reduction_*`` comparisons
+   against ``Native``;
 f. nothing under ``verl/clockstrider/`` or ``tests/clockstrider/`` leaks a private
    hostname, IP, filesystem path or credential.
 
@@ -460,11 +463,17 @@ def _write_inputs(tmp_path: Path, family: str = "h100") -> tuple[Path, Path]:
     return dataset, calib
 
 
-def test_bench_e2e_dry_run_writes_valid_artifacts(tmp_path):
-    """(e) The CLI runs clean on CPU and its three artifacts are internally consistent."""
+BENCH_WARMUP_STEPS = 5
+BENCH_MEAS_STEPS = 20
+BENCH_ARMS = ("Native", "L1", "L2", "L1+L2", "ClosedLoop")
+
+
+@pytest.fixture(scope="module")
+def bench_run(tmp_path_factory):
+    """Run ``bench_e2e.py --dry-run`` once; several tests read its artifacts."""
+    tmp_path = tmp_path_factory.mktemp("bench_e2e")
     dataset, calib = _write_inputs(tmp_path)
     out_dir = tmp_path / "out"
-    arms = ["Native", "L1", "L2", "L1+L2", "ClosedLoop"]
 
     proc = subprocess.run(
         [
@@ -477,11 +486,11 @@ def test_bench_e2e_dry_run_writes_valid_artifacts(tmp_path):
             "--device-family",
             "h100",
             "--warmup-steps",
-            "5",
+            str(BENCH_WARMUP_STEPS),
             "--meas-steps",
-            "20",
+            str(BENCH_MEAS_STEPS),
             "--arms",
-            ",".join(arms),
+            ",".join(BENCH_ARMS),
             "--out-dir",
             str(out_dir),
             "--world-size",
@@ -495,6 +504,13 @@ def test_bench_e2e_dry_run_writes_valid_artifacts(tmp_path):
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert proc.stderr.strip() == "", proc.stderr
+    return types.SimpleNamespace(proc=proc, out_dir=out_dir, dataset=dataset, calib=calib, arms=list(BENCH_ARMS))
+
+
+def test_bench_e2e_dry_run_writes_valid_artifacts(bench_run):
+    """(e) The CLI runs clean on CPU and its three artifacts are internally consistent."""
+    out_dir, arms = bench_run.out_dir, bench_run.arms
+    dataset, calib = bench_run.dataset, bench_run.calib
 
     iter_path = out_dir / "iter_progress.jsonl"
     result_path = out_dir / "result.json"
@@ -567,6 +583,132 @@ def test_bench_e2e_dry_run_writes_valid_artifacts(tmp_path):
     assert prov["dataset"]["sha256"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
     assert prov["calibration"]["sha256"] == hashlib.sha256(calib.read_bytes()).hexdigest()
     assert prov["upstream_partitioner"]["function"] == "get_seqlen_balanced_partitions"
+
+
+# ------------------------------------------------- per-iteration metric reporting
+
+_PER_ITER_FIELDS = (
+    "mean_iter_time_s",
+    "mean_iter_energy_j",
+    "delta_iter_time_s",
+    "delta_iter_time_pct",
+    "iter_energy_reduction_j",
+    "iter_energy_reduction_pct",
+)
+
+
+def test_per_iteration_averages_divide_measured_totals_by_meas_steps(bench_run):
+    """``mean_iter_*`` is the measured total over ``meas_steps``, warmup excluded."""
+    doc = json.loads((bench_run.out_dir / "result.json").read_text())
+
+    for arm in bench_run.arms:
+        res = doc["arms"][arm]
+        assert set(_PER_ITER_FIELDS) <= set(res), arm
+        assert res["meas_steps"] == BENCH_MEAS_STEPS
+        assert res["warmup_steps"] == BENCH_WARMUP_STEPS
+
+        # mean_iter_time_s == total_time_s / meas_steps
+        assert res["mean_iter_time_s"] == pytest.approx(res["total_time_s"] / BENCH_MEAS_STEPS, rel=0, abs=5e-7), arm
+        # mean_iter_energy_j == total_energy_j / meas_steps
+        assert res["mean_iter_energy_j"] == pytest.approx(res["total_energy_j"] / BENCH_MEAS_STEPS, rel=0, abs=5e-5), (
+            arm
+        )
+
+        # The divisor is meas_steps, not meas_steps + warmup_steps. With warmup folded
+        # in, the average would be strictly smaller, so these must differ.
+        wrong_divisor = res["total_time_s"] / (BENCH_MEAS_STEPS + BENCH_WARMUP_STEPS)
+        assert res["mean_iter_time_s"] > wrong_divisor, arm
+
+        # The measured per-step records sum back to the reported totals. Transition
+        # energy is counted in total_energy_j on top of the per-step phase energy.
+        steps = res["steps"]
+        assert len(steps) == BENCH_MEAS_STEPS, arm
+        assert sum(s["step_s"] for s in steps) == pytest.approx(res["total_time_s"], rel=1e-6), arm
+        assert sum(s["step_j"] for s in steps) + res["transition_j"] == pytest.approx(
+            res["total_energy_j"], rel=1e-6
+        ), arm
+
+        assert res["mean_iter_time_s"] > 0.0, arm
+        assert res["mean_iter_energy_j"] > 0.0, arm
+
+
+def test_per_iteration_comparison_against_native_is_exact(bench_run):
+    """Each arm's deltas are exactly the published formulas over the published means."""
+    doc = json.loads((bench_run.out_dir / "result.json").read_text())
+    native = doc["arms"]["Native"]
+    base_t = native["mean_iter_time_s"]
+    base_j = native["mean_iter_energy_j"]
+
+    # The baseline compares to itself as zero on every axis.
+    assert native["delta_iter_time_s"] == 0.0
+    assert native["delta_iter_time_pct"] == 0.0
+    assert native["iter_energy_reduction_j"] == 0.0
+    assert native["iter_energy_reduction_pct"] == 0.0
+
+    for arm in bench_run.arms:
+        res = doc["arms"][arm]
+        assert res["delta_iter_time_s"] == round(res["mean_iter_time_s"] - base_t, 6), arm
+        assert res["delta_iter_time_pct"] == round(100.0 * (res["mean_iter_time_s"] / base_t - 1.0), 4), arm
+        # Positive reduction == energy saved relative to Native.
+        assert res["iter_energy_reduction_j"] == round(base_j - res["mean_iter_energy_j"], 4), arm
+        assert res["iter_energy_reduction_pct"] == round(100.0 * (1.0 - res["mean_iter_energy_j"] / base_j), 4), arm
+        # Sign agreement: a joule saving and a percentage saving cannot disagree.
+        assert (res["iter_energy_reduction_j"] > 0) == (res["iter_energy_reduction_pct"] > 0), arm
+        assert (res["delta_iter_time_s"] > 0) == (res["delta_iter_time_pct"] > 0), arm
+
+    # At least one frequency-aware arm must actually reduce per-iteration energy,
+    # otherwise the metric is being reported but the mechanism is doing nothing.
+    assert any(doc["arms"][a]["iter_energy_reduction_j"] > 0.0 for a in ("L2", "L1+L2", "ClosedLoop"))
+
+
+def test_per_iteration_metrics_block_mirrors_the_arm_records(bench_run):
+    """The top-level summary block restates the arm records, not a second computation."""
+    doc = json.loads((bench_run.out_dir / "result.json").read_text())
+    block = doc["per_iteration_metrics"]
+
+    assert block["baseline_arm"] == "Native"
+    assert block["meas_steps"] == BENCH_MEAS_STEPS
+    assert block["warmup_steps_excluded"] == BENCH_WARMUP_STEPS
+    assert set(block["definitions"]) == set(_PER_ITER_FIELDS)
+    assert sorted(block["per_arm"]) == sorted(bench_run.arms)
+
+    for arm in bench_run.arms:
+        summary = block["per_arm"][arm]
+        assert set(summary) == set(_PER_ITER_FIELDS), arm
+        for field in _PER_ITER_FIELDS:
+            assert summary[field] == doc["arms"][arm][field], f"{arm}.{field}"
+
+
+def test_round_one_metric_field_names_still_resolve(bench_run):
+    """Backward compatibility: the old names remain and agree with the new ones."""
+    doc = json.loads((bench_run.out_dir / "result.json").read_text())
+    for arm in bench_run.arms:
+        res = doc["arms"][arm]
+        assert res["sim_per_step_s"] == res["mean_iter_time_s"], arm
+        assert res["sim_per_step_j"] == res["mean_iter_energy_j"], arm
+        assert res["sim_total_s"] == res["total_time_s"], arm
+        assert res["sim_total_j"] == res["total_energy_j"], arm
+        assert res["delta_t_pct"] == res["delta_iter_time_pct"], arm
+        assert {"energy_ratio_vs_native", "edp_ratio_vs_native"} <= set(res), arm
+
+
+def test_cli_output_states_per_iteration_averages(bench_run):
+    """The CLI must name what it averages, so a reader cannot mistake it for a total."""
+    stdout = bench_run.proc.stdout
+    assert f"{BENCH_MEAS_STEPS} measured iterations" in stdout
+    assert f"{BENCH_WARMUP_STEPS} warmup iterations 100% excluded" in stdout
+    assert "per-iteration averages" in stdout
+    assert "energy reduction is positive when the arm saves energy vs Native" in stdout
+
+    doc = json.loads((bench_run.out_dir / "result.json").read_text())
+    for arm in bench_run.arms:
+        res = doc["arms"][arm]
+        line = next(line for line in stdout.splitlines() if f" {arm:<11} " in line)
+        assert f"mean_iter_time={res['mean_iter_time_s'] * 1e3:.2f}ms" in line, arm
+        assert f"mean_iter_energy={res['mean_iter_energy_j']:.1f}J" in line, arm
+        assert f"{res['delta_iter_time_pct']:+.2f}%" in line, arm
+        assert f"saved {res['iter_energy_reduction_j']:+.1f}J" in line, arm
+        assert f"{res['iter_energy_reduction_pct']:+.2f}%" in line, arm
 
 
 def test_bench_e2e_rejects_unknown_arms_and_missing_inputs(tmp_path):
